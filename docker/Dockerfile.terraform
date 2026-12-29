@@ -1,1 +1,1 @@
-FROM ghcr.io/dependabot/dependabot-updater-terraform:v2.0.20261210043050@sha256:d1ca6e477b4c161103c946ea213132666f69948d675a6c8e880416cf0df6948b
+FROM ghcr.io/dependabot/dependabot-updater-terraform:v2.0.20261229160408@sha256:23ad2e489ffede971a505ef3d0c88524fc8fbb94daa54af565e9ea7c2ab53836
