@@ -78,6 +78,39 @@ describe('run', () => {
       context = new Context()
     })
 
+    test('it does not warn when Docker is v23 or higher', async () => {
+      jest
+        .spyOn(ImageService, 'getDockerVersion')
+        .mockResolvedValueOnce({Version: '24.0.7', ApiVersion: '1.43'} as any)
+
+      await run(context)
+
+      expect(core.warning).not.toHaveBeenCalledWith(
+        expect.stringContaining('Docker')
+      )
+    })
+
+    test('it warns without failing when Docker is older than v23', async () => {
+      jest
+        .spyOn(ImageService, 'getDockerVersion')
+        .mockResolvedValueOnce({Version: '20.10.24', ApiVersion: '1.41'} as any)
+
+      await run(context)
+
+      expect(core.warning).toHaveBeenCalledWith(
+        expect.stringContaining(
+          'Docker 20.10.24 detected. Docker versions older than v23 are deprecated'
+        )
+      )
+      expect(core.warning).toHaveBeenCalledWith(
+        expect.stringContaining('February 1, 2027')
+      )
+      expect(core.setFailed).not.toHaveBeenCalled()
+      expect(core.info).toHaveBeenCalledWith(
+        expect.stringContaining('🤖 ~ finished ~')
+      )
+    })
+
     test('it signs off at completion without any errors', async () => {
       await run(context)
 
@@ -406,6 +439,40 @@ describe('run', () => {
         'error-type': 'actions_workflow_unknown',
         'error-details': {
           'action-error': 'something went wrong'
+        }
+      })
+      expect(markJobAsProcessedSpy).toHaveBeenCalled()
+    })
+  })
+
+  describe('when the package manager has no configured updater image', () => {
+    beforeEach(() => {
+      jest.spyOn(ImageService, 'pull')
+      jest.spyOn(ApiClient.prototype, 'getJobDetails').mockImplementationOnce(
+        jest.fn(async () => {
+          return {'package-manager': 'unknown_ecosystem'} as JobDetails
+        })
+      )
+      context = new Context()
+    })
+
+    test('it fails the workflow without attempting to pull images', async () => {
+      await run(context)
+
+      expect(core.setFailed).toHaveBeenCalledWith(
+        expect.stringContaining('Error fetching updater images')
+      )
+      // eslint-disable-next-line @typescript-eslint/unbound-method
+      expect(ImageService.pull).not.toHaveBeenCalled()
+    })
+
+    test('it relays a descriptive failure message to the dependabot service', async () => {
+      await run(context)
+
+      expect(reportJobErrorSpy).toHaveBeenCalledWith({
+        'error-type': 'actions_workflow_image',
+        'error-details': {
+          'action-error': expect.stringContaining('unknown_ecosystem')
         }
       })
       expect(markJobAsProcessedSpy).toHaveBeenCalled()
@@ -868,6 +935,7 @@ describe('credentialsFromEnv', () => {
 })
 
 describe('getPackagesCredential', () => {
+  const originalServerUrl = process.env.GITHUB_SERVER_URL
   const experimentName = 'automatic_github_packages_auth'
   const alternateExperimentName = experimentName.replace(/_/g, '-')
   function createJobDetails(
@@ -887,10 +955,109 @@ describe('getPackagesCredential', () => {
 
   beforeEach(() => {
     process.env.GITHUB_TOKEN = 'test-token'
+    process.env.GITHUB_SERVER_URL = 'https://github.com'
   })
 
   afterEach(() => {
     delete process.env.GITHUB_TOKEN
+    if (originalServerUrl === undefined) {
+      delete process.env.GITHUB_SERVER_URL
+    } else {
+      process.env.GITHUB_SERVER_URL = originalServerUrl
+    }
+  })
+
+  describe('on GHE.com', () => {
+    beforeEach(() => {
+      process.env.GITHUB_SERVER_URL = 'https://test-tenant.ghe.com'
+    })
+
+    it.each([
+      ['bundler', 'rubygems_server', 'host', 'rubygems'],
+      ['docker', 'docker_registry', 'registry', 'containers'],
+      ['docker_compose', 'docker_registry', 'registry', 'containers'],
+      ['devcontainers', 'docker_registry', 'registry', 'containers'],
+      ['npm_and_yarn', 'npm_registry', 'registry', 'npm'],
+      ['bun', 'npm_registry', 'registry', 'npm'],
+      ['nuget', 'nuget_feed', 'host', 'nuget']
+    ])(
+      'creates a tenant-scoped fallback credential for %s',
+      (packageManager, type, location, registry) => {
+        const details = createJobDetails(packageManager, {
+          [experimentName]: true
+        })
+        const authentication =
+          type === 'npm_registry' || type === 'rubygems_server'
+            ? {token: 'test-actor:test-token'}
+            : {username: 'test-actor', password: 'test-token'}
+
+        expect(getPackagesCredential(details, 'test-actor')).toEqual({
+          type,
+          [location]: `${registry}.test-tenant.ghe.com`,
+          ...authentication,
+          'proxy-only': true
+        })
+      }
+    )
+
+    it('preserves an explicit host-wide tenant credential', () => {
+      const details = createJobDetails('nuget', {[experimentName]: true}, [
+        {type: 'nuget_feed', url: 'https://NUGET.TEST-TENANT.GHE.COM/'}
+      ])
+
+      expect(getPackagesCredential(details, 'test-actor')).toBeNull()
+    })
+
+    it.each([
+      'https://nuget.test-tenant.ghe.com/owner/index.json',
+      'https://nuget.other-tenant.ghe.com/',
+      'https://nuget.pkg.github.com/'
+    ])('keeps tenant fallback auth alongside credentials for %s', url => {
+      const details = createJobDetails('nuget', {[experimentName]: true}, [
+        {type: 'nuget_feed', url}
+      ])
+
+      expect(getPackagesCredential(details, 'test-actor')).toEqual({
+        type: 'nuget_feed',
+        host: 'nuget.test-tenant.ghe.com',
+        username: 'test-actor',
+        password: 'test-token',
+        'proxy-only': true
+      })
+    })
+
+    it.each([
+      'https://TEST-TENANT.GHE.COM/',
+      'https://test-tenant.ghe.com:443'
+    ])('recognizes the tenant server URL %s', serverUrl => {
+      process.env.GITHUB_SERVER_URL = serverUrl
+      const details = createJobDetails('nuget', {[experimentName]: true})
+
+      expect(getPackagesCredential(details, 'test-actor')?.host).toBe(
+        'nuget.test-tenant.ghe.com'
+      )
+    })
+  })
+
+  it.each([
+    undefined,
+    'https://github.example.com',
+    'https://ghe.com',
+    'https://nested.test-tenant.ghe.com',
+    'https://test-tenant.ghe.com.example.com',
+    'http://test-tenant.ghe.com',
+    'https://test-tenant.ghe.com:8443'
+  ])('does not derive tenant credentials from %s', serverUrl => {
+    if (serverUrl === undefined) {
+      delete process.env.GITHUB_SERVER_URL
+    } else {
+      process.env.GITHUB_SERVER_URL = serverUrl
+    }
+    const details = createJobDetails('nuget', {[experimentName]: true})
+
+    expect(getPackagesCredential(details, 'test-actor')?.host).toBe(
+      'nuget.pkg.github.com'
+    )
   })
 
   describe('when the package manager is unsupported', () => {
@@ -911,14 +1078,15 @@ describe('getPackagesCredential', () => {
         expect(cred).toEqual({
           type: 'rubygems_server',
           host: 'rubygems.pkg.github.com',
-          token: 'test-actor:test-token'
+          token: 'test-actor:test-token',
+          'proxy-only': true
         })
       })
 
-      it('does not create a duplicate credential', () => {
+      it('preserves an explicit credential using a URL', () => {
         const existingCred: Credential = {
           type: 'rubygems_server',
-          host: 'rubygems.pkg.github.com',
+          url: 'https://RUBYGEMS.PKG.GITHUB.COM/',
           token: 'some-other-actor:some-other-token'
         }
         const details = createJobDetails('bundler', {[experimentName]: true}, [
@@ -939,14 +1107,15 @@ describe('getPackagesCredential', () => {
           type: 'docker_registry',
           registry: 'ghcr.io',
           username: 'test-actor',
-          password: 'test-token'
+          password: 'test-token',
+          'proxy-only': true
         })
       })
 
-      it('does not create a duplicate credential', () => {
+      it('preserves an explicit credential using a host', () => {
         const existingCred: Credential = {
           type: 'docker_registry',
-          registry: 'ghcr.io',
+          host: 'GHCR.IO',
           username: 'some-other-actor',
           password: 'some-other-token'
         }
@@ -970,14 +1139,15 @@ describe('getPackagesCredential', () => {
           type: 'docker_registry',
           registry: 'ghcr.io',
           username: 'test-actor',
-          password: 'test-token'
+          password: 'test-token',
+          'proxy-only': true
         })
       })
 
-      it('does not create a duplicate credential', () => {
+      it('creates a credential alongside an explicit path-scoped URL', () => {
         const existingCred: Credential = {
           type: 'docker_registry',
-          registry: 'ghcr.io',
+          url: 'https://GHCR.IO/other-owner/',
           username: 'some-other-actor',
           password: 'some-other-token'
         }
@@ -987,8 +1157,62 @@ describe('getPackagesCredential', () => {
           [existingCred]
         )
         const cred = getPackagesCredential(details, 'test-actor')
-        expect(cred).toBeNull()
+        expect(cred).toEqual({
+          type: 'docker_registry',
+          registry: 'ghcr.io',
+          username: 'test-actor',
+          password: 'test-token',
+          'proxy-only': true
+        })
       })
+
+      it('creates a credential alongside mixed host-wide and path-scoped locations', () => {
+        const existingCred: Credential = {
+          type: 'docker_registry',
+          registry: 'ghcr.io',
+          url: 'https://GHCR.IO/other-owner/',
+          username: 'some-other-actor',
+          password: 'some-other-token'
+        }
+        const details = createJobDetails(
+          'docker_compose',
+          {[experimentName]: true},
+          [existingCred]
+        )
+        const cred = getPackagesCredential(details, 'test-actor')
+        expect(cred).toEqual({
+          type: 'docker_registry',
+          registry: 'ghcr.io',
+          username: 'test-actor',
+          password: 'test-token',
+          'proxy-only': true
+        })
+      })
+
+      it.each(['https://GHCR.IO/owner/../', 'https://GHCR.IO/%2e%2e/'])(
+        'creates a credential alongside a dot-segment URL: %s',
+        url => {
+          const existingCred: Credential = {
+            type: 'docker_registry',
+            url,
+            username: 'some-other-actor',
+            password: 'some-other-token'
+          }
+          const details = createJobDetails(
+            'docker_compose',
+            {[experimentName]: true},
+            [existingCred]
+          )
+          const cred = getPackagesCredential(details, 'test-actor')
+          expect(cred).toEqual({
+            type: 'docker_registry',
+            registry: 'ghcr.io',
+            username: 'test-actor',
+            password: 'test-token',
+            'proxy-only': true
+          })
+        }
+      )
     })
   })
 
@@ -1003,14 +1227,15 @@ describe('getPackagesCredential', () => {
           type: 'docker_registry',
           registry: 'ghcr.io',
           username: 'test-actor',
-          password: 'test-token'
+          password: 'test-token',
+          'proxy-only': true
         })
       })
 
-      it('does not create a duplicate credential', () => {
+      it('preserves an explicit credential using a registry', () => {
         const existingCred: Credential = {
           type: 'docker_registry',
-          registry: 'ghcr.io',
+          registry: 'GHCR.IO/',
           username: 'some-other-actor',
           password: 'some-other-token'
         }
@@ -1032,16 +1257,17 @@ describe('getPackagesCredential', () => {
         const cred = getPackagesCredential(details, 'test-actor')
         expect(cred).toEqual({
           type: 'maven_repository',
-          url: 'https://maven.pkg.github.com/test-org',
+          host: 'maven.pkg.github.com',
           username: 'test-actor',
-          password: 'test-token'
+          password: 'test-token',
+          'proxy-only': true
         })
       })
 
-      it('does not create a duplicate credential with no trailing slash', () => {
+      it('creates a credential alongside an explicit cross-owner URL', () => {
         const existingCred: Credential = {
           type: 'maven_repository',
-          url: 'https://maven.pkg.github.com/TEST-ORG',
+          url: 'https://MAVEN.PKG.GITHUB.COM/OTHER-ORG',
           username: 'some-other-actor',
           password: 'some-other-token'
         }
@@ -1049,13 +1275,19 @@ describe('getPackagesCredential', () => {
           existingCred
         ])
         const cred = getPackagesCredential(details, 'test-actor')
-        expect(cred).toBeNull()
+        expect(cred).toEqual({
+          type: 'maven_repository',
+          host: 'maven.pkg.github.com',
+          username: 'test-actor',
+          password: 'test-token',
+          'proxy-only': true
+        })
       })
 
-      it('does not create a duplicate credential with a trailing slash', () => {
+      it('creates a credential alongside an explicit path-scoped registry', () => {
         const existingCred: Credential = {
           type: 'maven_repository',
-          url: 'https://maven.pkg.github.com/TEST-ORG/',
+          registry: 'MAVEN.PKG.GITHUB.COM/OTHER-ORG/',
           username: 'some-other-actor',
           password: 'some-other-token'
         }
@@ -1063,7 +1295,13 @@ describe('getPackagesCredential', () => {
           existingCred
         ])
         const cred = getPackagesCredential(details, 'test-actor')
-        expect(cred).toBeNull()
+        expect(cred).toEqual({
+          type: 'maven_repository',
+          host: 'maven.pkg.github.com',
+          username: 'test-actor',
+          password: 'test-token',
+          'proxy-only': true
+        })
       })
     })
   })
@@ -1075,16 +1313,17 @@ describe('getPackagesCredential', () => {
         const cred = getPackagesCredential(details, 'test-actor')
         expect(cred).toEqual({
           type: 'maven_repository',
-          url: 'https://maven.pkg.github.com/test-org',
+          host: 'maven.pkg.github.com',
           username: 'test-actor',
-          password: 'test-token'
+          password: 'test-token',
+          'proxy-only': true
         })
       })
 
-      it('does not create a duplicate credential', () => {
+      it('preserves an explicit host-wide credential', () => {
         const existingCred: Credential = {
           type: 'maven_repository',
-          url: 'https://maven.pkg.github.com/TEST-ORG',
+          host: 'MAVEN.PKG.GITHUB.COM',
           username: 'some-other-actor',
           password: 'some-other-token'
         }
@@ -1093,6 +1332,26 @@ describe('getPackagesCredential', () => {
         ])
         const cred = getPackagesCredential(details, 'test-actor')
         expect(cred).toBeNull()
+      })
+
+      it('creates a credential alongside a non-bare host', () => {
+        const existingCred: Credential = {
+          type: 'maven_repository',
+          host: 'MAVEN.PKG.GITHUB.COM/',
+          username: 'some-other-actor',
+          password: 'some-other-token'
+        }
+        const details = createJobDetails('gradle', {[experimentName]: true}, [
+          existingCred
+        ])
+        const cred = getPackagesCredential(details, 'test-actor')
+        expect(cred).toEqual({
+          type: 'maven_repository',
+          host: 'maven.pkg.github.com',
+          username: 'test-actor',
+          password: 'test-token',
+          'proxy-only': true
+        })
       })
     })
   })
@@ -1107,14 +1366,15 @@ describe('getPackagesCredential', () => {
         expect(cred).toEqual({
           type: 'npm_registry',
           registry: 'npm.pkg.github.com',
-          token: 'test-actor:test-token'
+          token: 'test-actor:test-token',
+          'proxy-only': true
         })
       })
 
-      it('does not create a duplicate credential', () => {
+      it('preserves an explicit credential using a URL', () => {
         const existingCred: Credential = {
           type: 'npm_registry',
-          registry: 'npm.pkg.github.com',
+          url: 'https://NPM.PKG.GITHUB.COM/',
           token: 'some-other-actor:some-other-token'
         }
         const details = createJobDetails(
@@ -1124,6 +1384,81 @@ describe('getPackagesCredential', () => {
         )
         const cred = getPackagesCredential(details, 'test-actor')
         expect(cred).toBeNull()
+      })
+
+      it('preserves an explicit credential using canonical port 443', () => {
+        const existingCred: Credential = {
+          type: 'npm_registry',
+          url: 'https://NPM.PKG.GITHUB.COM:443/',
+          token: 'some-other-actor:some-other-token'
+        }
+        const details = createJobDetails(
+          'npm_and_yarn',
+          {[experimentName]: true},
+          [existingCred]
+        )
+        const cred = getPackagesCredential(details, 'test-actor')
+        expect(cred).toBeNull()
+      })
+
+      it('creates a credential alongside an explicit path-scoped URL', () => {
+        const existingCred: Credential = {
+          type: 'npm_registry',
+          url: 'https://NPM.PKG.GITHUB.COM/some-path/',
+          token: 'some-other-actor:some-other-token'
+        }
+        const details = createJobDetails(
+          'npm_and_yarn',
+          {[experimentName]: true},
+          [existingCred]
+        )
+        const cred = getPackagesCredential(details, 'test-actor')
+        expect(cred).toEqual({
+          type: 'npm_registry',
+          registry: 'npm.pkg.github.com',
+          token: 'test-actor:test-token',
+          'proxy-only': true
+        })
+      })
+
+      it('creates a credential alongside an explicit credential on another port', () => {
+        const existingCred: Credential = {
+          type: 'npm_registry',
+          url: 'https://NPM.PKG.GITHUB.COM:8443/',
+          token: 'some-other-actor:some-other-token'
+        }
+        const details = createJobDetails(
+          'npm_and_yarn',
+          {[experimentName]: true},
+          [existingCred]
+        )
+        const cred = getPackagesCredential(details, 'test-actor')
+        expect(cred).toEqual({
+          type: 'npm_registry',
+          registry: 'npm.pkg.github.com',
+          token: 'test-actor:test-token',
+          'proxy-only': true
+        })
+      })
+
+      it('creates a credential alongside a non-canonical default port', () => {
+        const existingCred: Credential = {
+          type: 'npm_registry',
+          url: 'https://NPM.PKG.GITHUB.COM:0443/',
+          token: 'some-other-actor:some-other-token'
+        }
+        const details = createJobDetails(
+          'npm_and_yarn',
+          {[experimentName]: true},
+          [existingCred]
+        )
+        const cred = getPackagesCredential(details, 'test-actor')
+        expect(cred).toEqual({
+          type: 'npm_registry',
+          registry: 'npm.pkg.github.com',
+          token: 'test-actor:test-token',
+          'proxy-only': true
+        })
       })
     })
   })
@@ -1136,14 +1471,15 @@ describe('getPackagesCredential', () => {
         expect(cred).toEqual({
           type: 'npm_registry',
           registry: 'npm.pkg.github.com',
-          token: 'test-actor:test-token'
+          token: 'test-actor:test-token',
+          'proxy-only': true
         })
       })
 
-      it('does not create a duplicate credential', () => {
+      it('preserves an explicit credential using a registry', () => {
         const existingCred: Credential = {
           type: 'npm_registry',
-          registry: 'npm.pkg.github.com',
+          registry: 'NPM.PKG.GITHUB.COM/',
           token: 'some-other-actor:some-other-token'
         }
         const details = createJobDetails('bun', {[experimentName]: true}, [
@@ -1187,9 +1523,10 @@ describe('getPackagesCredential', () => {
         const cred = getPackagesCredential(details, 'test-actor')
         expect(cred).toEqual({
           type: 'nuget_feed',
-          url: 'https://nuget.pkg.github.com/test-org/index.json',
+          host: 'nuget.pkg.github.com',
           username: 'test-actor',
-          password: 'test-token'
+          password: 'test-token',
+          'proxy-only': true
         })
       })
 
@@ -1200,16 +1537,17 @@ describe('getPackagesCredential', () => {
         const cred = getPackagesCredential(details, 'test-actor')
         expect(cred).toEqual({
           type: 'nuget_feed',
-          url: 'https://nuget.pkg.github.com/test-org/index.json',
+          host: 'nuget.pkg.github.com',
           username: 'test-actor',
-          password: 'test-token'
+          password: 'test-token',
+          'proxy-only': true
         })
       })
 
-      it('does not create a duplicate credential', () => {
+      it('creates a credential alongside an explicit cross-owner URL', () => {
         const existingCred: Credential = {
           type: 'nuget_feed',
-          url: 'https://nuget.pkg.github.com/TEST-ORG/index.json',
+          url: 'https://NUGET.PKG.GITHUB.COM/OTHER-ORG/index.json/',
           username: 'some-other-actor',
           password: 'some-other-token'
         }
@@ -1217,7 +1555,13 @@ describe('getPackagesCredential', () => {
           existingCred
         ])
         const cred = getPackagesCredential(details, 'test-actor')
-        expect(cred).toBeNull()
+        expect(cred).toEqual({
+          type: 'nuget_feed',
+          host: 'nuget.pkg.github.com',
+          username: 'test-actor',
+          password: 'test-token',
+          'proxy-only': true
+        })
       })
     })
   })

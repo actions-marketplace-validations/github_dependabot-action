@@ -11,6 +11,7 @@ import {PROXY_IMAGE_NAME, updaterImageName} from './docker-tags'
 import {ImageService, MetricReporter} from './image-service'
 import {getJobParameters} from './inputs'
 import {Updater} from './updater'
+import {isDockerVersionSupported} from './utils'
 
 type Context = typeof github.context
 
@@ -24,6 +25,8 @@ const FALLBACK_CONTAINER_REGISTRY =
   'dependabot-acr-apim-production.azure-api.net'
 const FEATURE_DISABLE_GHCR_PULL = 'disable-ghcr-pull'
 const FEATURE_PULL_FROM_AZURE = 'azure-registry-backup'
+const DOCKER_VERSION_CHANGELOG_URL =
+  'https://github.blog/changelog/2026-12-08-dependabot-will-require-docker-v23-or-higher-ga/'
 
 let jobId: number
 
@@ -80,6 +83,18 @@ export async function run(context: Context): Promise<void> {
       params.updaterImage || updaterImageName(details['package-manager'])
     let proxyImage = PROXY_IMAGE_NAME
 
+    if (!updaterImage) {
+      await failJob(
+        apiClient,
+        'Error fetching updater images',
+        new Error(
+          `No updater image is configured for package manager '${details['package-manager']}' in this action revision`
+        ),
+        DependabotErrorType.Image
+      )
+      return
+    }
+
     // The sendMetrics function is used to send metrics to the API client.
     // It uses the package manager as a tag to identify the metric.
     const sendMetricsWithPackageManager: MetricReporter = async (
@@ -111,6 +126,8 @@ export async function run(context: Context): Promise<void> {
         core.info('Adding GitHub Packages credential')
         credentials.push(packagesCred)
       }
+
+      await checkDockerVersion()
 
       core.startGroup('Pulling updater images')
       let imagesPulled = false
@@ -261,7 +278,75 @@ export function getPackagesCredential(
       break
   }
 
+  if (credential !== null) {
+    credential['proxy-only'] = true
+  }
+
   return credential
+}
+
+function hasCredentialForHost(
+  jobDetails: JobDetails,
+  type: string,
+  host: string
+): boolean {
+  return jobDetails['credentials-metadata'].some(credential => {
+    if (credential.type !== type) {
+      return false
+    }
+
+    if (
+      credential.host !== undefined &&
+      credential.host.toLowerCase() !== host
+    ) {
+      return false
+    }
+
+    const locations = [credential.url, credential.registry].filter(
+      (value): value is string => value !== undefined
+    )
+
+    return (
+      (credential.host !== undefined || locations.length > 0) &&
+      locations.every(value => isHostWideCredentialLocation(value, host))
+    )
+  })
+}
+
+function isHostWideCredentialLocation(
+  value: string | undefined,
+  host: string
+): boolean {
+  if (!value) {
+    return false
+  }
+
+  // Inspect the raw value so URL normalization cannot hide dot segments or
+  // non-canonical ports that the proxy would reject.
+  const match = value.match(/^(?:https:\/\/)?([^/?#]+)(\/[^?#]*)?(?:[?#].*)?$/i)
+  if (!match) {
+    return false
+  }
+
+  const authority = match[1].toLowerCase()
+  const path = match[2] ?? ''
+  return (
+    (authority === host || authority === `${host}:443`) &&
+    path.replace(/\/+$/, '') === ''
+  )
+}
+
+function getPackagesHost(
+  registry: 'rubygems' | 'containers' | 'npm' | 'nuget'
+): string {
+  const tenant = process.env.GITHUB_SERVER_URL?.match(
+    /^https:\/\/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ghe\.com)(?::443)?\/?$/i
+  )
+  if (tenant) {
+    return `${registry}.${tenant[1].toLowerCase()}`
+  }
+
+  return registry === 'containers' ? 'ghcr.io' : `${registry}.pkg.github.com`
 }
 
 function getRubyGemsPackagesCredential(
@@ -269,11 +354,8 @@ function getRubyGemsPackagesCredential(
   actor: string,
   githubToken: string
 ): Credential | null {
-  const host = 'rubygems.pkg.github.com'
-  const existingIndex = jobDetails['credentials-metadata'].findIndex(
-    c => c.type === 'rubygems_server' && (c.host || '').toLowerCase() === host
-  )
-  if (existingIndex !== -1) {
+  const host = getPackagesHost('rubygems')
+  if (hasCredentialForHost(jobDetails, 'rubygems_server', host)) {
     return null
   }
 
@@ -290,13 +372,8 @@ function getDockerPackagesCredential(
   actor: string,
   githubToken: string
 ): Credential | null {
-  const registry = 'ghcr.io'
-  const existingIndex = jobDetails['credentials-metadata'].findIndex(
-    c =>
-      c.type === 'docker_registry' &&
-      (c.registry || '').toLowerCase() === registry
-  )
-  if (existingIndex !== -1) {
+  const registry = getPackagesHost('containers')
+  if (hasCredentialForHost(jobDetails, 'docker_registry', registry)) {
     return null
   }
 
@@ -314,20 +391,15 @@ function getMavenPackagesCredential(
   actor: string,
   githubToken: string
 ): Credential | null {
-  const url = `https://maven.pkg.github.com/${jobDetails.source.repo.split('/')[0]}`
-  const existingIndex = jobDetails['credentials-metadata'].findIndex(
-    c =>
-      c.type === 'maven_repository' &&
-      (c.url || '').toLowerCase().replace(/\/$/, '') === url.toLowerCase()
-  )
-  if (existingIndex !== -1) {
+  const host = 'maven.pkg.github.com'
+  if (hasCredentialForHost(jobDetails, 'maven_repository', host)) {
     return null
   }
 
-  // proxy expects `url`, `username`, and `password` fields
+  // proxy expects `host`, `username`, and `password` fields
   return {
     type: 'maven_repository',
-    url,
+    host,
     username: actor,
     password: githubToken
   }
@@ -338,12 +410,8 @@ function getNpmPackagesCredential(
   actor: string,
   githubToken: string
 ): Credential | null {
-  const registry = 'npm.pkg.github.com'
-  const existingIndex = jobDetails['credentials-metadata'].findIndex(
-    c =>
-      c.type === 'npm_registry' && (c.registry || '').toLowerCase() === registry
-  )
-  if (existingIndex !== -1) {
+  const registry = getPackagesHost('npm')
+  if (hasCredentialForHost(jobDetails, 'npm_registry', registry)) {
     return null
   }
 
@@ -360,21 +428,15 @@ function getNuGetPackagesCredential(
   actor: string,
   githubToken: string
 ): Credential | null {
-  const orgName = jobDetails.source.repo.split('/')[0]
-  const feedUrl = `https://nuget.pkg.github.com/${orgName}/index.json`
-  const existingIndex = jobDetails['credentials-metadata'].findIndex(
-    c =>
-      c.type === 'nuget_feed' &&
-      (c.url || '').toLowerCase() === feedUrl.toLowerCase()
-  )
-  if (existingIndex !== -1) {
+  const host = getPackagesHost('nuget')
+  if (hasCredentialForHost(jobDetails, 'nuget_feed', host)) {
     return null
   }
 
-  // proxy expects `url` and allows either `token` or `username` and `password` fields
+  // proxy expects `host` and allows either `token` or `username` and `password` fields
   return {
     type: 'nuget_feed',
-    url: feedUrl,
+    host,
     username: actor,
     password: githubToken
   }
@@ -395,6 +457,20 @@ async function failJob(
   await apiClient.markJobAsProcessed()
   setFailed(message, error)
   botSay('finished: error reported to Dependabot')
+}
+
+async function checkDockerVersion(): Promise<void> {
+  const info = await ImageService.getDockerVersion()
+  if (!info || isDockerVersionSupported(info)) {
+    return
+  }
+
+  const detected = info.Version || `API ${info.ApiVersion}`
+  core.warning(
+    `Docker ${detected} detected. Docker versions older than v23 are deprecated for Dependabot, ` +
+      `and support will be removed on February 1, 2027. Please upgrade Docker on this runner to v23 or higher. ` +
+      `See ${DOCKER_VERSION_CHANGELOG_URL}`
+  )
 }
 
 function botSay(message: string): void {
@@ -464,8 +540,6 @@ export function credentialsFromEnv(): Credential[] {
         core.setSecret((e as Record<string, unknown>)[key] as string)
       }
     }
-
-    // TODO: Filter down to only credentials relevant to this job.
   }
 
   return parsed
