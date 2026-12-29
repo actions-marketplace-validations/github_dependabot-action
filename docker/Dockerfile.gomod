@@ -1,1 +1,1 @@
-FROM ghcr.io/dependabot/dependabot-updater-gomod:v2.0.20261210043050@sha256:8701009e6064328f35433e5dd7120e9d4a5bb887540176dc8ee8f7eb548fcb86
+FROM ghcr.io/dependabot/dependabot-updater-gomod:v2.0.20261229160408@sha256:935825461eae9598e4f76b8e4c18361cb15ebe487e59e1ea17603d21e1442102

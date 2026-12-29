@@ -1,1 +1,1 @@
-FROM ghcr.io/dependabot/dependabot-updater-gradle:v2.0.20261210043050@sha256:e5e7bf2767770cda941e1b34743d3af34319d5bb266095792ab25a45111b22e4
+FROM ghcr.io/dependabot/dependabot-updater-gradle:v2.0.20261229160408@sha256:933da40dfea8c953066cc93518519e5769ca15b5a5a1588e86cfd4945d70dd4c
